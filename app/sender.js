@@ -28,7 +28,7 @@ const QUALITY = {
 
 let info = null;
 let ws = null;
-let pc = null;
+const pcs = new Map(); // 受信側の id -> RTCPeerConnection(1対多)
 let stream = null;
 let selectedId = null;
 let selectedName = null;
@@ -36,6 +36,7 @@ let selectedDisplayId = null;
 let quality = 'text';
 let streaming = false;
 let receiverConnected = false;
+let receiverCount = 0;
 let refreshTimer = null;
 
 function setStatus(state, text, sub = '') {
@@ -48,7 +49,9 @@ function updateStatus() {
   if (!streaming) {
     setStatus('wait', '待機中', receiverConnected ? '受信側は接続済みです。配信を開始してください' : '受信側の起動を待っています');
   } else if (receiverConnected) {
-    setStatus('ok', '配信中', '受信側に映像を送信しています');
+    setStatus('ok', '配信中', receiverCount > 1
+      ? `${receiverCount} 台の受信側に映像を送信しています`
+      : '受信側に映像を送信しています');
   } else {
     setStatus('wait', '配信準備完了', '受信側の接続を待っています…');
   }
@@ -138,30 +141,33 @@ function connectSignaling() {
   ws.onopen = () => ws.send(JSON.stringify({ type: 'hello', role: 'sender' }));
   ws.onmessage = async (ev) => {
     const msg = JSON.parse(ev.data);
-    if (msg.type === 'receiver-ready' && stream) await startPeer();
-    else if (msg.type === 'answer' && pc) await pc.setRemoteDescription(msg.description);
-    else if (msg.type === 'ice' && pc) await pc.addIceCandidate(msg.candidate).catch(() => {});
+    const peer = msg.peer ?? 0; // 旧シグナリング(番号なし)でも動くように
+    if (msg.type === 'receiver-ready' && stream) await startPeer(peer);
+    else if (msg.type === 'answer' && pcs.has(peer)) await pcs.get(peer).setRemoteDescription(msg.description);
+    else if (msg.type === 'ice' && pcs.has(peer)) await pcs.get(peer).addIceCandidate(msg.candidate).catch(() => {});
+    else if (msg.type === 'peer-left' && pcs.has(peer)) { pcs.get(peer).close(); pcs.delete(peer); }
   };
   ws.onclose = () => setTimeout(connectSignaling, 1500);
 }
 
-async function startPeer() {
-  if (pc) pc.close();
-  pc = new RTCPeerConnection();
+async function startPeer(peer) {
+  if (pcs.has(peer)) pcs.get(peer).close();
+  const pc = new RTCPeerConnection();
+  pcs.set(peer, pc);
   for (const track of stream.getTracks()) pc.addTrack(track, stream);
-  preferH264();
+  preferH264(pc);
   applyQuality();
   pc.onicecandidate = (e) => {
-    if (e.candidate) ws.send(JSON.stringify({ type: 'ice', candidate: e.candidate }));
+    if (e.candidate) ws.send(JSON.stringify({ type: 'ice', candidate: e.candidate, peer }));
   };
   const offer = await pc.createOffer();
   await pc.setLocalDescription(offer);
-  ws.send(JSON.stringify({ type: 'offer', description: pc.localDescription }));
+  ws.send(JSON.stringify({ type: 'offer', description: pc.localDescription, peer }));
 }
 
 // H.264 を最優先にする。Mac/Windows ともハードウェア処理できるため
 // エンコード/デコード遅延と CPU 負荷が下がる
-function preferH264() {
+function preferH264(pc) {
   try {
     const codecs = RTCRtpSender.getCapabilities('video').codecs;
     const h264 = codecs.filter((c) => /h264/i.test(c.mimeType));
@@ -178,14 +184,15 @@ function preferH264() {
 function applyQuality() {
   const q = QUALITY[quality];
   if (stream) stream.getVideoTracks()[0].contentHint = q.hint;
-  if (!pc) return;
-  for (const sender of pc.getSenders()) {
-    if (!sender.track || sender.track.kind !== 'video') continue;
-    const params = sender.getParameters();
-    params.degradationPreference = q.degrade;
-    if (!params.encodings || !params.encodings.length) params.encodings = [{}];
-    params.encodings[0].maxBitrate = q.maxBitrate;
-    sender.setParameters(params).catch(() => {});
+  for (const pc of pcs.values()) {
+    for (const sender of pc.getSenders()) {
+      if (!sender.track || sender.track.kind !== 'video') continue;
+      const params = sender.getParameters();
+      params.degradationPreference = q.degrade;
+      if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+      params.encodings[0].maxBitrate = q.maxBitrate;
+      sender.setParameters(params).catch(() => {});
+    }
   }
 }
 
@@ -239,7 +246,8 @@ autoChk.addEventListener('change', () => {
 function stopCast() {
   streaming = false;
   window.native.setStreaming(false);
-  if (pc) { pc.close(); pc = null; }
+  for (const pc of pcs.values()) pc.close();
+  pcs.clear();
   if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
   startBtn.style.display = '';
   stopBtn.style.display = 'none';
@@ -670,11 +678,13 @@ async function tryAutoStart() {
 
   window.native.onPeersChanged((peers) => {
     receiverConnected = peers.receiver;
+    receiverCount = peers.receivers || (peers.receiver ? 1 : 0);
     updateAutoResOption(peers.receiverScreen);
     updateStatus();
   });
   const peers = await window.native.getPeers();
   receiverConnected = peers.receiver;
+  receiverCount = peers.receivers || (peers.receiver ? 1 : 0);
   updateAutoResOption(peers.receiverScreen);
 
   connectSignaling();
